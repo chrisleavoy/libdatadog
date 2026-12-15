@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use core::task::{Context, Poll};
-use std::sync::LazyLock;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -10,12 +9,16 @@ use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel};
 use hyper_util::client::proxy::matcher::Matcher;
 
 use super::Connector;
+use super::NonBlockingCell;
 use super::conn_stream::{ConnStream, ConnStreamError};
 #[cfg(feature = "tls-core")]
 use super::https;
 
-// Read getenv only once at init to avoid concurrency issues with the environment.
-static PROXY_MATCHER: LazyLock<Matcher> = LazyLock::new(Matcher::from_env);
+// Read getenv at first use only, to avoid concurrency issues with the environment. Threads racing
+// on the first use may each read it; one matcher is kept. A `NonBlockingCell`, not a `LazyLock`:
+// `Connector::new` forces it, so it must not leave a child forked during its initialization
+// blocked on it.
+static PROXY_MATCHER: NonBlockingCell<Matcher> = NonBlockingCell::new();
 
 /// Wraps a direct `Connector` to additionally honor the `HTTP(S)_PROXY`/`http(s)_proxy`
 /// and `NO_PROXY`/`no_proxy` environment variables.
@@ -38,7 +41,7 @@ impl HttpProxyConnector {
         #[cfg(feature = "tls-core")]
         let proxy_dialer = tls_config.clone().map(https::build_https_connector);
         Self {
-            matcher: &PROXY_MATCHER,
+            matcher: PROXY_MATCHER.get_or_init(|| Box::new(Matcher::from_env())),
             #[cfg(feature = "tls-core")]
             tls_config,
             #[cfg(feature = "tls-core")]
@@ -112,7 +115,7 @@ fn tunnel_destination(uri: hyper::Uri) -> Result<hyper::Uri, http::Error> {
 mod tests {
     use super::*;
     use alloc::sync::Arc;
-    use std::sync::OnceLock;
+    use std::sync::{LazyLock, OnceLock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[cfg_attr(miri, ignore = "native proxy machinery; no crate unsafe in path")]

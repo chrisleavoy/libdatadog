@@ -17,7 +17,9 @@ mod native {
     use std::fs::OpenOptions;
     use std::future::Future;
     use std::io::Write;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
+
+    use once_cell::race::OnceBox;
 
     use libdd_capabilities::http::{
         BodySender, ChunkFuture, HttpClientCapability, HttpError, ResponseFuture,
@@ -34,7 +36,11 @@ mod native {
 
     #[derive(Clone)]
     pub struct NativeHttpClient {
-        client: Arc<OnceLock<GenericHttpClient<Connector>>>,
+        /// Built on first use. A `OnceBox`, not a `OnceLock`: building the first client builds the
+        /// default connector, which loads the root certificates on Linux. A `fork()` landing in
+        /// the middle of it would leave a `OnceLock` marked as being initialized by a thread that
+        /// does not exist in the child, and a client reused in the child would block forever.
+        client: Arc<OnceBox<GenericHttpClient<Connector>>>,
         /// If this client is setup for periodic flushes. This mostly affects connection pooling,
         /// see [`HttpClientCapability::new_periodic`].
         periodic: bool,
@@ -62,7 +68,7 @@ mod native {
         /// connections. See [`HttpClientCapability::new_periodic`] for rationale.
         pub fn new_periodic() -> Self {
             Self {
-                client: Arc::new(OnceLock::new()),
+                client: Arc::new(OnceBox::new()),
                 periodic: true,
             }
         }
@@ -153,7 +159,7 @@ mod native {
     impl HttpClientCapability for NativeHttpClient {
         fn new_client() -> Self {
             Self {
-                client: Arc::new(OnceLock::new()),
+                client: Arc::new(OnceBox::new()),
                 periodic: false,
             }
         }
@@ -180,11 +186,11 @@ mod native {
 
                 let client = client_lock
                     .get_or_init(|| {
-                        if periodic {
+                        Box::new(if periodic {
                             new_client_periodic()
                         } else {
                             new_default_client()
-                        }
+                        })
                     })
                     .clone();
                 let hyper_req = req.map(Body::from_bytes);
@@ -213,7 +219,10 @@ mod native {
         }
 
         fn request_streamed(&self, req: http::Request<()>) -> (BodySender, ResponseFuture) {
-            let client = self.client.get_or_init(new_default_client).clone();
+            let client = self
+                .client
+                .get_or_init(|| Box::new(new_default_client()))
+                .clone();
             let response_limit = req.extensions().get::<ResponseBodyLimit>().copied();
             let (sender, body) = Body::channel();
             let hyper_req = req.map(|()| body);

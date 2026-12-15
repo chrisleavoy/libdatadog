@@ -28,7 +28,8 @@ mod native {
     use libdd_capabilities::maybe_send::MaybeSend;
     use libdd_networking::connector::Connector;
     use libdd_networking::http_common::{
-        Body, GenericHttpClient, new_client_periodic, new_default_client,
+        Body, GenericHttpClient, new_client_periodic, new_client_periodic_with, new_default_client,
+        new_default_client_with,
     };
     use libdd_types::MutexExt;
 
@@ -44,6 +45,8 @@ mod native {
         /// If this client is setup for periodic flushes. This mostly affects connection pooling,
         /// see [`HttpClientCapability::new_periodic`].
         periodic: bool,
+        /// Overrides the process-wide default connector.
+        connector: Option<Connector>,
     }
 
     pub struct NativeBodySender(libdd_networking::http_common::Sender);
@@ -59,6 +62,7 @@ mod native {
             f.debug_struct("NativeHttpClient")
                 .field("initialized", &self.client.get().is_some())
                 .field("periodic", &self.periodic)
+                .field("custom_connector", &self.connector.is_some())
                 .finish()
         }
     }
@@ -70,6 +74,30 @@ mod native {
             Self {
                 client: Arc::new(OnceBox::new()),
                 periodic: true,
+                connector: None,
+            }
+        }
+
+        /// A client whose connections use `connector` instead of the
+        /// process-wide default connector.
+        /// `periodic` mirrors [`NativeHttpClient::new_periodic`].
+        pub fn with_connector(connector: Connector, periodic: bool) -> Self {
+            Self {
+                client: Arc::new(OnceBox::new()),
+                periodic,
+                connector: Some(connector),
+            }
+        }
+
+        fn build_client(
+            periodic: bool,
+            connector: Option<&Connector>,
+        ) -> GenericHttpClient<Connector> {
+            match connector {
+                Some(connector) if periodic => new_client_periodic_with(connector.clone()),
+                Some(connector) => new_default_client_with(connector.clone()),
+                None if periodic => new_client_periodic(),
+                None => new_default_client(),
             }
         }
     }
@@ -161,6 +189,7 @@ mod native {
             Self {
                 client: Arc::new(OnceBox::new()),
                 periodic: false,
+                connector: None,
             }
         }
 
@@ -175,6 +204,7 @@ mod native {
         ) -> impl Future<Output = Result<http::Response<bytes::Bytes>, HttpError>> + MaybeSend
         {
             let periodic = self.periodic;
+            let connector = self.connector.clone();
             let client_lock = self.client.clone();
             let response_limit = req.extensions().get::<ResponseBodyLimit>().copied();
             async move {
@@ -186,11 +216,7 @@ mod native {
 
                 let client = client_lock
                     .get_or_init(|| {
-                        Box::new(if periodic {
-                            new_client_periodic()
-                        } else {
-                            new_default_client()
-                        })
+                        Box::new(NativeHttpClient::build_client(periodic, connector.as_ref()))
                     })
                     .clone();
                 let hyper_req = req.map(Body::from_bytes);
@@ -221,7 +247,12 @@ mod native {
         fn request_streamed(&self, req: http::Request<()>) -> (BodySender, ResponseFuture) {
             let client = self
                 .client
-                .get_or_init(|| Box::new(new_default_client()))
+                .get_or_init(|| {
+                    Box::new(NativeHttpClient::build_client(
+                        false,
+                        self.connector.as_ref(),
+                    ))
+                })
                 .clone();
             let response_limit = req.extensions().get::<ResponseBodyLimit>().copied();
             let (sender, body) = Body::channel();

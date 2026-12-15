@@ -42,6 +42,12 @@ pub use certificate_distrust::platform_verifier_with_distrust;
 #[cfg(feature = "hyper-proxy")]
 mod proxy;
 
+#[cfg(feature = "hyper-proxy")]
+pub use hyper_util::client::proxy::matcher::Matcher;
+
+#[cfg(feature = "hyper-proxy")]
+pub use proxy::proxy_url_routable;
+
 // Skipped under Miri: the certificate distrust tests exercise ring-backed
 // signature verification, whose FFI cannot execute there.
 #[cfg(all(test, feature = "https", not(feature = "use_webpki_roots"), not(miri)))]
@@ -59,10 +65,9 @@ pub enum Connector {
     Proxy(Box<proxy::HttpProxyConnector>),
 }
 
-/// The cell type of this crate's lazily built statics: `DEFAULT_CONNECTOR`, `proxy::PROXY_MATCHER`
-/// (forced inside `Connector::new`), the TLS configuration of the reqwest client builder, and the
-/// distrusted keys of the certificate verifier. It must never make a caller wait for another
-/// thread.
+/// The cell type of this crate's lazily built statics: `DEFAULT_CONNECTOR`, the TLS configuration
+/// of the reqwest client builder, and the distrusted keys of the certificate verifier. It must
+/// never make a caller wait for another thread.
 ///
 /// On Linux, building the connector loads the root certificates, which is slow enough for a
 /// `fork()` to land in the middle of it. A `LazyLock` or `OnceLock` would then be inherited marked
@@ -96,7 +101,18 @@ impl Connector {
     /// expensive operation. Access the globally cached connector via Connector::default(), which
     /// calls this once, or once per thread racing on its first use.
     fn new() -> Self {
-        // Load the root certificates once for both the direct connector and the proxy.
+        #[cfg(feature = "tls-core")]
+        let tls_config = https::build_tls_config().ok();
+
+        Self::direct(
+            #[cfg(feature = "tls-core")]
+            tls_config,
+        )
+    }
+
+    /// A connector routing connections through the proxies selected by `matcher`.
+    #[cfg(feature = "hyper-proxy")]
+    pub fn with_proxy(matcher: Matcher) -> Self {
         #[cfg(feature = "tls-core")]
         let tls_config = https::build_tls_config().ok();
 
@@ -105,14 +121,12 @@ impl Connector {
             tls_config.clone(),
         );
 
-        #[cfg(feature = "hyper-proxy")]
-        let direct = Connector::Proxy(Box::new(proxy::HttpProxyConnector::new(
+        Connector::Proxy(Box::new(proxy::HttpProxyConnector::new(
             direct,
+            matcher,
             #[cfg(feature = "tls-core")]
             tls_config,
-        )));
-
-        direct
+        )))
     }
 
     /// A direct connector using `tls_config`, or plain HTTP if no TLS configuration could be
@@ -369,8 +383,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     #[cfg(feature = "tls-core")]
-    /// Verify that building the connector loads the root certificates only once, also when the
-    /// direct connector is wrapped in the proxy connector.
+    /// Verify that building the connector loads the root certificates only once.
     fn test_new_builds_tls_config_once() {
         let built = || super::https::TLS_CONFIGS_BUILT.with(|built| built.get());
         let before = built();
@@ -485,6 +498,18 @@ mod tests {
             0,
             "child did not initialize its own value"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[cfg(all(feature = "tls-core", feature = "hyper-proxy"))]
+    fn test_with_proxy_builds_tls_config_once() {
+        use super::Matcher;
+
+        let built = || super::https::TLS_CONFIGS_BUILT.with(|built| built.get());
+        let before = built();
+        let _connector = super::Connector::with_proxy(Matcher::builder().build());
+        assert_eq!(built() - before, 1);
     }
 
     #[test]

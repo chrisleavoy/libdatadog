@@ -14,8 +14,11 @@ use core::future::Future;
 use core::pin::Pin;
 #[cfg(feature = "http-client")]
 use core::task::{Context, Poll};
+
 #[cfg(feature = "http-client")]
-use std::sync::LazyLock;
+mod fork_safe_once;
+#[cfg(feature = "http-client")]
+use fork_safe_once::ForkSafeOnce;
 
 #[cfg(unix)]
 pub mod uds;
@@ -58,13 +61,16 @@ pub enum Connector {
     Proxy(Box<proxy::HttpProxyConnector>),
 }
 
+/// Not a `LazyLock`: building the connector loads the root certificates, which is slow enough
+/// for a `fork()` to land in the middle of it. The child would then inherit a `LazyLock` that
+/// no thread in the child ever finishes initializing, and block forever on first use.
 #[cfg(feature = "http-client")]
-static DEFAULT_CONNECTOR: LazyLock<Connector> = LazyLock::new(Connector::new);
+static DEFAULT_CONNECTOR: ForkSafeOnce<Connector> = ForkSafeOnce::new();
 
 #[cfg(feature = "http-client")]
 impl Default for Connector {
     fn default() -> Self {
-        DEFAULT_CONNECTOR.clone()
+        DEFAULT_CONNECTOR.get_or_init(Connector::new).clone()
     }
 }
 
@@ -140,13 +146,12 @@ pub(crate) mod https {
     /// In FIPS mode, the caller must install the FIPS provider before any TLS use.
     #[cfg(feature = "https")]
     fn ensure_crypto_provider_initialized() {
-        use std::sync::Once;
-
-        static INIT_CRYPTO_PROVIDER: Once = Once::new();
-
-        INIT_CRYPTO_PROVIDER.call_once(|| {
+        // Not a `Once`: like `DEFAULT_CONNECTOR`, a fork during its initialization would leave
+        // the child blocked on it. Installing is idempotent: if another thread installed a
+        // provider first, `install_default` only reports that one is already set.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+        }
     }
 
     /// In FIPS mode, the caller must install the FIPS-compliant crypto provider
